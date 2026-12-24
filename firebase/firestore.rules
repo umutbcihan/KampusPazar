@@ -1,0 +1,249 @@
+rules_version = '2';
+
+// KampüsPazar Firestore güvenlik kuralları
+// -----------------------------------------------------------------------------
+// İstemci (Android uygulaması) kontrolleri yalnızca kullanıcı deneyimi içindir;
+// asıl güvenlik buradadır. Uygulama değiştirilse veya API doğrudan çağrılsa bile:
+//   * Sadece .edu.tr uzantılı ve e-postası DOĞRULANMIŞ kullanıcılar veri okuyabilir.
+//   * Her öğrenci yalnızca kendi kampüsünün ilanlarını görebilir (kapalı devre).
+//   * İlanı yalnızca sahibi değiştirebilir / silebilir.
+//   * Sohbetleri ve mesajları yalnızca iki katılımcı okuyabilir.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function email() {
+      return request.auth.token.email.lower();
+    }
+
+    // ad@[alt.]universite.edu.tr
+    function isStudentEmail() {
+      return signedIn()
+        && request.auth.token.email is string
+        && email().matches('^[a-z0-9._%+-]+@([a-z0-9-]+[.])+edu[.]tr$');
+    }
+
+    function verifiedStudent() {
+      return isStudentEmail() && request.auth.token.email_verified == true;
+    }
+
+    // "ali@ogr.ktu.edu.tr" -> "ktu"  (CampusEmail.campusOf ile aynı kural)
+    function myCampus() {
+      let labels = email().split('@')[1].split('[.]');
+      return labels[labels.size() - 3];
+    }
+
+    function isOwnString(value, minLen, maxLen) {
+      return value is string && value.size() >= minLen && value.size() <= maxLen;
+    }
+
+    // ---------------------------------------------------------------- users
+    match /users/{uid} {
+      allow read: if verifiedStudent();
+      // Kayıt anında (doğrulamadan önce) oluşturulur.
+      allow create: if isStudentEmail()
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['name', 'email', 'campus', 'department', 'createdAt'])
+        && isOwnString(request.resource.data.name, 1, 60)
+        && isOwnString(request.resource.data.department, 0, 80)
+        && request.resource.data.email == email()
+        && request.resource.data.campus == myCampus()
+        && request.resource.data.createdAt == request.time;
+      allow update: if isStudentEmail()
+        && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'department'])
+        && isOwnString(request.resource.data.name, 1, 60)
+        && isOwnString(request.resource.data.department, 0, 80);
+      allow delete: if false;
+
+      // Kullanıcı değerlendirmeleri (satıcı puanı ve yorumu).
+      // Her öğrenci başka bir öğrenciye tek bir değerlendirme bırakır/günceller.
+      match /reviews/{reviewerId} {
+        allow read: if verifiedStudent();
+        allow create, update: if verifiedStudent()
+          && request.auth.uid == reviewerId
+          && request.auth.uid != uid
+          && request.resource.data.keys().hasOnly(['reviewerId', 'reviewerName', 'rating', 'comment', 'createdAt'])
+          && request.resource.data.reviewerId == request.auth.uid
+          && isOwnString(request.resource.data.reviewerName, 1, 60)
+          && request.resource.data.rating is int
+          && request.resource.data.rating >= 1
+          && request.resource.data.rating <= 5
+          && isOwnString(request.resource.data.comment, 0, 300)
+          && request.resource.data.createdAt == request.time;
+        allow delete: if verifiedStudent() && request.auth.uid == reviewerId;
+      }
+
+      // Beğeniler: yalnızca sahibi görür. Beğeni eklemek/kaldırmak, ilanın likeCount
+      // sayacını AYNI toplu yazımda +1/-1 değiştirmeyi gerektirir (sayaç şişirilemez).
+      match /favorites/{listingId} {
+        allow read: if verifiedStudent() && request.auth.uid == uid;
+        allow create: if verifiedStudent()
+          && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['createdAt'])
+          && request.resource.data.createdAt == request.time
+          && likeCountAfter(listingId) == likeCountBefore(listingId) + 1;
+        // İlan silinmişse beğeni tek başına kaldırılabilir.
+        allow delete: if verifiedStudent()
+          && request.auth.uid == uid
+          && (!exists(listingPath(listingId))
+              || likeCountAfter(listingId) == likeCountBefore(listingId) - 1);
+        allow update: if false;
+      }
+    }
+
+    // ------------------------------------------------------------- listings
+    function listingPath(listingId) {
+      return /databases/$(database)/documents/listings/$(listingId);
+    }
+
+    function favoritePath(listingId) {
+      return /databases/$(database)/documents/users/$(request.auth.uid)/favorites/$(listingId);
+    }
+
+    function likeCountBefore(listingId) {
+      return get(listingPath(listingId)).data.get('likeCount', 0);
+    }
+
+    function likeCountAfter(listingId) {
+      return getAfter(listingPath(listingId)).data.get('likeCount', 0);
+    }
+
+    function validListing(d) {
+      return d.keys().hasOnly(['title', 'description', 'price', 'category', 'condition', 'imageUrls',
+                               'brand', 'meetupPoint', 'likeCount', 'sellerId', 'sellerName', 'campus',
+                               'status', 'createdAt'])
+        && isOwnString(d.title, 3, 80)
+        && isOwnString(d.description, 0, 1000)
+        && d.price is int && d.price >= 0 && d.price <= 1000000
+        && d.category in ['BOOKS', 'NOTES', 'ELECTRONICS', 'DORM', 'CLOTHING', 'BIKE', 'MUSIC', 'HOBBY', 'OTHER']
+        && d.condition in ['NEW', 'LIKE_NEW', 'USED']
+        // En fazla 4 fotoğraf (Storage URL'si veya gömülü Base64); belge boyutu sınırı 1 MiB'tır.
+        && d.get('imageUrls', []) is list && d.get('imageUrls', []).size() <= 4
+        && isOwnString(d.get('brand', ''), 0, 40)
+        && isOwnString(d.get('meetupPoint', ''), 0, 60)
+        && d.get('likeCount', 0) == 0
+        && isOwnString(d.sellerName, 1, 60);
+    }
+
+    match /listings/{listingId} {
+      // resource == null: silinmiş/olmayan belgeyi dinleyen ekran hata almasın.
+      allow read: if verifiedStudent()
+        && (resource == null
+            || resource.data.campus == myCampus()
+            || resource.data.sellerId == request.auth.uid);
+      allow create: if verifiedStudent()
+        && validListing(request.resource.data)
+        && request.resource.data.sellerId == request.auth.uid
+        && request.resource.data.campus == myCampus()
+        && request.resource.data.status == 'active'
+        && request.resource.data.createdAt == request.time;
+      // Sahip durumu (aktif/satıldı) veya ilan detaylarını düzenleyebilir.
+      // Aynı kampüsteki herkes beğeni sayacını, beğeni belgesiyle birlikte ±1 değiştirebilir.
+      allow update: if verifiedStudent() && (statusChange() || ownerEdit() || likeChange(listingId));
+
+      function statusChange() {
+        return resource.data.sellerId == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+          && request.resource.data.status in ['active', 'sold'];
+      }
+
+      function ownerEdit() {
+        let d = request.resource.data;
+        return resource.data.sellerId == request.auth.uid
+          && d.diff(resource.data).affectedKeys().hasOnly([
+              'title', 'description', 'price', 'previousPrice', 'category', 'condition', 'brand', 'meetupPoint', 'updatedAt'
+             ])
+          && isOwnString(d.title, 3, 80)
+          && isOwnString(d.description, 0, 1000)
+          && d.price is int && d.price >= 0 && d.price <= 1000000
+          && (!('previousPrice' in d) || d.previousPrice == null || (d.previousPrice is int && d.previousPrice >= 0 && d.previousPrice <= 1000000))
+          && d.category in ['BOOKS', 'NOTES', 'ELECTRONICS', 'DORM', 'CLOTHING', 'BIKE', 'MUSIC', 'HOBBY', 'OTHER']
+          && d.condition in ['NEW', 'LIKE_NEW', 'USED']
+          && isOwnString(d.get('brand', ''), 0, 40)
+          && isOwnString(d.get('meetupPoint', ''), 0, 60);
+      }
+
+      function likeChange(listingId) {
+        let before = resource.data.get('likeCount', 0);
+        let after = request.resource.data.likeCount;
+        return resource.data.campus == myCampus()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likeCount'])
+          && ((after == before + 1 && !exists(favoritePath(listingId)) && existsAfter(favoritePath(listingId)))
+              || (after == before - 1 && exists(favoritePath(listingId)) && !existsAfter(favoritePath(listingId))));
+      }
+      allow delete: if verifiedStudent() && resource.data.sellerId == request.auth.uid;
+    }
+
+    // ---------------------------------------------------------------- chats
+    match /chats/{chatId} {
+      function isParticipant(data) {
+        return request.auth.uid in data.participants;
+      }
+
+      allow read: if verifiedStudent() && (resource == null || isParticipant(resource.data));
+
+      // Sohbeti yalnızca alıcı, aynı kampüsteki aktif bir ilan için başlatabilir.
+      allow create: if verifiedStudent()
+        && chatId == request.resource.data.listingId + '_' + request.auth.uid
+        && request.resource.data.buyerId == request.auth.uid
+        && request.resource.data.sellerId != request.auth.uid
+        && request.resource.data.participants.size() == 2
+        && request.resource.data.participants.hasAll([request.auth.uid, request.resource.data.sellerId])
+        && request.resource.data.lastMessage == ''
+        && request.resource.data.updatedAt == request.time
+        && listingOf(request.resource.data.listingId).sellerId == request.resource.data.sellerId
+        && listingOf(request.resource.data.listingId).campus == myCampus()
+        && listingOf(request.resource.data.listingId).status == 'active';
+
+      allow update: if verifiedStudent()
+        && isParticipant(resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastMessage', 'lastSenderId', 'updatedAt'])
+        && request.resource.data.lastSenderId == request.auth.uid
+        && request.resource.data.updatedAt == request.time;
+
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow read: if verifiedStudent() && isParticipant(chatData(chatId));
+        allow create: if verifiedStudent()
+          && isParticipant(chatData(chatId))
+          && request.resource.data.keys().hasOnly(['senderId', 'text', 'createdAt', 'offer'])
+          && request.resource.data.senderId == request.auth.uid
+          && isOwnString(request.resource.data.text, 1, 1000)
+          && request.resource.data.createdAt == request.time
+          && validOffer(request.resource.data, chatId);
+        allow update, delete: if false;
+      }
+
+      // Fiyat teklifini yalnızca alıcı verebilir; tutar 1 ₺ – 1.000.000 ₺ arası tam sayı olmalı.
+      function validOffer(m, chatId) {
+        return !('offer' in m)
+          || (m.offer is int && m.offer >= 1 && m.offer <= 1000000
+              && chatData(chatId).buyerId == request.auth.uid);
+      }
+    }
+
+    function listingOf(listingId) {
+      return get(/databases/$(database)/documents/listings/$(listingId)).data;
+    }
+
+    function chatData(chatId) {
+      return get(/databases/$(database)/documents/chats/$(chatId)).data;
+    }
+
+    // -------------------------------------------------------------- reports
+    // Şikayetleri uygulama içinden kimse okuyamaz; Firebase Console'dan incelenir.
+    match /reports/{reportId} {
+      allow create: if verifiedStudent()
+        && request.resource.data.keys().hasOnly(['listingId', 'reporterId', 'reason', 'createdAt'])
+        && request.resource.data.reporterId == request.auth.uid
+        && isOwnString(request.resource.data.listingId, 1, 128)
+        && isOwnString(request.resource.data.reason, 1, 200);
+      allow read, update, delete: if false;
+    }
+  }
+}

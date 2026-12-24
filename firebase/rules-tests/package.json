@@ -1,0 +1,16 @@
+{
+  "name": "kampuspazar-rules-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "firebase emulators:exec --only firestore --project demo-kampuspazar --config ../../firebase.json \"node --test\"",
+    "emulator": "firebase emulators:start --only auth,firestore --project demo-kampuspazar --config ../../firebase.json",
+    "seed": "node seed-emulator.mjs",
+    "photos": "bash push-sample-photos.sh"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^5.0.2",
+    "firebase": "^12.19.0",
+    "firebase-tools": "^15.38.1"
+  }
+}

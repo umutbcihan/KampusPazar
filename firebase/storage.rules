@@ -1,0 +1,21 @@
+rules_version = '2';
+
+// Yalnızca AppConfig.USE_FIREBASE_STORAGE = true olduğunda kullanılır.
+service firebase.storage {
+  match /b/{bucket}/o {
+    function verifiedStudent() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email.lower().matches('^[a-z0-9._%+-]+@([a-z0-9-]+[.])+edu[.]tr$');
+    }
+
+    match /listing_images/{uid}/{fileName} {
+      allow read: if verifiedStudent();
+      allow create, update: if verifiedStudent()
+        && request.auth.uid == uid
+        && request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+      allow delete: if verifiedStudent() && request.auth.uid == uid;
+    }
+  }
+}
