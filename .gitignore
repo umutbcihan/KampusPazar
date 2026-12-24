@@ -1,0 +1,17 @@
+*.iml
+.gradle/
+/local.properties
+.idea/
+.DS_Store
+build/
+/captures
+.externalNativeBuild
+.cxx
+.kotlin/
+# Firebase yapılandırması kişiye özeldir; repoya eklemeyin
+app/google-services.json
+node_modules/
+firebase-debug.log
+firestore-debug.log
+dist/
+~$*
